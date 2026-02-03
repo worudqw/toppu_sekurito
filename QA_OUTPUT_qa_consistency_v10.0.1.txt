@@ -1,0 +1,93 @@
+St0ckOS QA Consistency — v10.0.1 / cockpit 2026-02-03.2 / templates v10.0.1
+
+✅ Python syntax
+✅ Import smoke: stockos_cockpit.tables
+✅ Import smoke: stockos_cockpit.execution_tab
+✅ Import smoke: stockos_cockpit.pings_tab
+✅ Import smoke: stockos_cockpit.context_tab
+✅ Import smoke: stockos_cockpit.advanced_tab
+✅ Import smoke: stockos_cockpit.utils
+✅ Import smoke: stockos_cockpit.positions
+✅ Import smoke: stockos_cockpit.analytics
+✅ Import smoke: stockos_cockpit.live_refresh
+✅ Import smoke: stockos_cockpit.regime_pack
+✅ Import smoke: stockos_cockpit.behavior_matrix
+✅ Import smoke: stockos_cockpit.glossary
+✅ Import smoke: stockos_cockpit.plan_views
+✅ Import smoke: stockos_cockpit.convexity_pack
+✅ Import smoke: stockos_cockpit.account_cockpit
+✅ Import smoke: stockos_cockpit.single_account_cockpit
+✅ Level parser corpus
+✅ Release smoke (offline)
+✅ Version consistency: app.py ↔ package constants
+✅ Doc version ok: St0ckOS_Protocol_v10.0.1.md
+✅ Doc version ok: St0ckOS_Command_Templates_v10.0.1.md
+✅ Doc version ok: St0ckOS_Workflow_Overview_v10.0.1.md
+✅ Doc version ok: St0ckOS_Manifest_v10.0.1.md
+✅ Doc version ok: St0ckOS_CustomGPT_Instructions_v10.0.1_St0ckOS.md
+✅ Doc version ok: St0ckOS_Architecture_Map_v10.0.1.md
+✅ Doc version ok: St0ckOS_Schema_Map_v10.0.1.md
+✅ Doc version ok: St0ckOS_Handbook_v10.0.1.md
+✅ Doc version ok: St0ckOS_Emergency_Handbook_v10.0.1.md
+✅ Doc version ok: St0ckOS_Decision_Log_v10.0.1.md
+✅ Doc version ok: QA_Engineering_NextSteps_v10.0.1.md
+✅ Doc version ok: Innovation_Engineering_NextSteps_v10.0.1.md
+✅ Doc version ok: St0ckOS_PatchNotes_2026-02-03.md
+✅ Doc version ok: St0ckOS_CustomGPT_Instructions_v4.0.0_DevRoom.md
+✅ Embedded refs: core instructions protocol filename matches PROTOCOL_VERSION
+✅ Embedded refs: DevRoom '(current: ...)' matches PROTOCOL_VERSION
+✅ Embedded refs: DevRoom protocol artifact filenames match PROTOCOL_VERSION
+✅ Embedded refs: Command Templates TRADING OS tags match TRADING_OS_TEMPLATE_VERSION
+✅ Embedded refs: Protocol TRADING OS tags match TRADING_OS_TEMPLATE_VERSION
+✅ Canonical spec sentence in St0ckOS_Workflow_Overview_v10.0.1.md
+✅ Canonical spec sentence in St0ckOS_Protocol_v10.0.1.md
+✅ Canonical spec sentence in St0ckOS_Manifest_v10.0.1.md
+✅ Near scoring spec (values)
+✅ Near scoring spec (Protocol anchor)
+✅ Convexity pack spec (values)
+✅ ⚠️ Convexity pack spec (Protocol anchor)
+   Missing optional anchor tag: [CONVEXITY_PACK_SPEC v10.0.1]
+✅ Regime TP2 ladder coupling (ping)
+✅ Default Sleeve fallback
+✅ Advisories eval: DAYS_IN_TRADE
+✅ Advisories eval: TRIGGER_DISTANCE_PCT
+✅ Exists: St0ckOS_Emergency_Handbook_v10.0.1.md
+✅ Exists: St0ckOS_Emergency_Handbook_v10.0.1.pdf
+✅ Ping Center surfaces Emergency Handbook
+✅ CustomGPT char budget: St0ckOS_CustomGPT_Instructions_v10.0.1_St0ckOS.md
+✅ CustomGPT char budget: St0ckOS_CustomGPT_Instructions_v4.0.0_DevRoom.md
+✅ Manifest version refs
+✅ Pointer docs: no versioned backticked filenames
+✅ Decision Log refs: templates versionless
+✅ Decision Log refs: pings.py versionless
+✅ Workbook (Sandbox) version/build ok
+✅ Workbook (Production) version/build ok
+✅ Workbook (Sandbox) LatestWeek sync
+✅ Workbook (Production) LatestWeek sync
+✅ Workbook (Sandbox) Week-table contract
+❌ Workbook (Production) Week-table contract
+   Week 2: header not found at N2 or R2
+✅ Workbook commit levels (XML health)
+❌ Bump-safety (dry bump on clones)
+   Workbook (Production) (clone) workbook.xml: workbook.xml contains <fileRecoveryPr> (Excel may have repaired this file).
+✅ Workbook (Sandbox) XML Health
+❌ Workbook (Production) workbook.xml
+   workbook.xml contains <fileRecoveryPr> (Excel may have repaired this file).
+✅ Workbook (Production) XML Health
+✅ Split-row integrity
+✅ Split-row aggregation (view)
+✅ YF flattener
+✅ Rolling beta ddof consistency
+✅ Delta detector (no-delta)
+✅ Delta detector (split-row no-false-buy)
+✅ Delta detector (fill entry no-event)
+✅ Ping signatures
+✅ Ping snapshot: trigger ping optional lines
+✅ Plan normalization: watchlist trigger_px backfill
+✅ Ping snapshot: batch trigger ping
+✅ Sleeve normalization
+✅ Bundle hygiene: single patchnotes
+✅ Bundle hygiene: no TEST workbooks
+✅ Bundle hygiene: no legacy v5.x artifacts
+✅ P0 guard: no globals() gating (account_cockpit)
+✅ Packaging hygiene (no __pycache__/.pyc)

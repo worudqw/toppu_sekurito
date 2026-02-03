@@ -1,0 +1,1103 @@
+St0ckOS v9.0.2 → v9.1.0 patch diff (selected files)
+
+========================================================================================
+# stockos_cockpit/constants.py
+--- a/stockos_cockpit/constants.py+++ b/stockos_cockpit/constants.py@@ -1,5 +1,5 @@ """St0ckOS Cockpit constants.
+-Release: v9.0.2 (2026-02-02)
++Release: v9.1.0 (2026-02-02)
+ Notes
+ -----
+ - PROTOCOL_VERSION is the canonical version string used by:
+@@ -18,9 +18,9 @@ # =========================
+ 
+ # Protocol version (docs + templates)
+-PROTOCOL_VERSION = "v9.0.2"
++PROTOCOL_VERSION = "v9.1.0"
+ # Build identifier (date-based; operator debugging)
+-COCKPIT_VERSION = "2026-02-02.12"
++COCKPIT_VERSION = "2026-02-02.13"
+ # =========================
+ # Defaults
+ # =========================
+@@ -30,7 +30,7 @@ 
+ # Keep command templates stable by default (anti-drift).
+ # This value is ONLY used in generated ping blocks that include an explicit version tag.
+-TRADING_OS_TEMPLATE_VERSION = "v9.0.2"
++TRADING_OS_TEMPLATE_VERSION = "v9.1.0"
+ # =========================
+ # DevRoom knowledge pack
+ # =========================
+
+========================================================================================
+# stockos_cockpit/utils.py
+--- a/stockos_cockpit/utils.py+++ b/stockos_cockpit/utils.py@@ -1,6 +1,6 @@ """Shared utilities (pure-ish helpers).
+ 
+-Release: v9.0.2 (2026-02-02)
++Release: v9.1.0 (2026-02-02)
+ Notes
+ -----
+ - Keep helpers deterministic and side-effect free where possible.
+@@ -11,6 +11,7 @@ from __future__ import annotations
+ 
+ import re
++from datetime import date as _date
+ from typing import Any, Dict, List, Optional
+ 
+ # Week tab helpers (anti-drift: keep Week # selection deterministic)
+@@ -32,6 +33,37 @@ 
+ import numpy as np
+ import pandas as pd
++
++# Trading-day helpers (deterministic; weekdays-only approximation)
++def trading_days_between(start: _date, end: _date, *, clamp_nonnegative: bool = True) -> Optional[int]:
++    """Return business-day count between start (inclusive) and end (exclusive).
++
++    Notes
++    -----
++    - Deterministic approximation of "trading days" (weekdays only; does not model market holidays).
++    - Used for time stops and DAYS_IN_TRADE advisory metrics (UI-only).
++    """
++    try:
++        if start is None or end is None:
++            return None
++        s = np.datetime64(start)
++        e = np.datetime64(end)
++        n = int(np.busday_count(s, e))
++        if clamp_nonnegative and n < 0:
++            return 0
++        return n
++    except Exception:
++        return None
++
++
++def trading_days_since(start: _date, as_of: Optional[_date] = None) -> Optional[int]:
++    """Return trading-day count from start date to as_of (default: today)."""
++    try:
++        end = as_of or _date.today()
++        return trading_days_between(start, end)
++    except Exception:
++        return None
++
+ 
+ 
+ _NUM_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
+
+========================================================================================
+# stockos_cockpit/views.py
+--- a/stockos_cockpit/views.py+++ b/stockos_cockpit/views.py@@ -1,6 +1,6 @@ """View builders (positions, alerts, watchlist).
+ 
+-Release: v9.0.2 (2026-02-02)
++Release: v9.1.0 (2026-02-02)
+ These functions are intentionally UI-agnostic:
+ - They return DataFrames and primitive types for Streamlit to render.
+ """
+@@ -25,7 +25,7 @@     is_actionable_distance,
+     proximity_band,
+ )
+-from .utils import infer_trigger_type, safe_float, safe_int, norm_tier, pick_num, norm_sleeve, infer_trigger_px
++from .utils import infer_trigger_type, safe_float, safe_int, norm_tier, pick_num, norm_sleeve, infer_trigger_px, trading_days_since
+ from .levels import parse_level_min, parse_level_range
+ 
+ # Protocol default: when TimeStopDays is missing (workbook + plan), assume 10 trading days.
+@@ -358,7 +358,7 @@             vol20_ann = np.nan
+ 
+ 
+-        # time-in-trade: use the earliest entry date among grouped rows
++        # time-in-trade (trading days): use the earliest entry date among grouped rows
+         days_in_trade = None
+         try:
+             dates = []
+@@ -372,7 +372,7 @@                         continue
+             if dates:
+                 ed = min(dates)
+-                days_in_trade = (date.today() - ed).days
++                days_in_trade = trading_days_since(ed, as_of=date.today())
+         except Exception:
+             days_in_trade = None
+ 
+
+========================================================================================
+# stockos_cockpit/gate_engine.py
+--- a/stockos_cockpit/gate_engine.py+++ b/stockos_cockpit/gate_engine.py@@ -1,6 +1,6 @@ """Gate Engine (computed from workbook; deterministic).
+ 
+-Release: v9.0.2 (2026-02-02)
++Release: v9.1.0 (2026-02-02)
+ The workbook ships an Excel Gate_Dashboard sheet, but cached formula values are not
+ always available when read by openpyxl (`data_only=True`). This module provides a
+ deterministic fallback that computes gate metrics from:
+@@ -268,12 +268,27 @@     return roll, debug
+ 
+ 
+-def compute_gate_dashboard(workbook, *, selected_sheet: str | None = None) -> Tuple[pd.DataFrame, Dict[str, Any]]:
++def compute_gate_dashboard(
++    workbook,
++    *,
++    selected_sheet: str | None = None,
++    scope: str | None = None,
++) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+     """Compute gate dashboard table from workbook (Trade_Rollup + Config, with Week-tab fallback).
+ 
+     selected_sheet:
+         Optional Week tab name. Used as a hint for the *latest week* when computing Gate 1
+         orphan logic (WeekLastSeen < LatestWeek).
++
++    scope:
++        Which closed-trade window to score gates on:
++        - "LATEST_WEEK" (default): closed trades where WeekClosed == latest week
++        - "ALL": all closed trades in the rollup
++
++        Notes:
++        - Orphan detection always uses the latest week (scope does not apply).
++        - This scope impacts payoff/max-loss/repeatability stats so Execution Vibe Check is not
++          dominated by stale history.
+ 
+     Returns
+     -------
+@@ -282,7 +297,11 @@     cfg = load_config_params(workbook)
+     tr = load_trade_rollup(workbook)
+ 
+-    debug: Dict[str, Any] = {"closed_ct": 0, "open_ct": 0, "rollup_source": "TRADE_ROLLUP"}
++    debug: Dict[str, Any] = {
++        "closed_ct": 0,
++        "open_ct": 0,
++        "rollup_source": "TRADE_ROLLUP",
++    }
+ 
+     # Fallback: build a minimal rollup from Week tables when Trade_Rollup is empty (common on clean templates).
+     if tr is None or tr.empty:
+@@ -299,22 +318,13 @@     tr = tr.copy()
+     tr["Status_norm"] = tr.get("Status", "").astype(str).str.strip().str.lower()
+ 
+-    closed = tr[tr["Status_norm"] == "closed"].copy()
++    closed_all = tr[tr["Status_norm"] == "closed"].copy()
+     open_ = tr[tr["Status_norm"] == "open"].copy()
+ 
+-    debug["closed_ct"] = int(len(closed))
+-    debug["open_ct"] = int(len(open_))
+-
+-    def _num(s: pd.Series) -> pd.Series:
+-        return pd.to_numeric(s, errors="coerce")
+-
+-    realized = _num(closed.get("RealizedPnl", pd.Series(dtype=float))).dropna()
+-
+-    # Gate 1 — Orphans (requires WeekLastSeen + a notion of latest week)
++    # Gate 1 — Orphans requires a notion of latest week (WeekLastSeen < LatestWeek)
+     latest_week_cfg = int(cfg.get("LatestWeek", 0) or 0)
+     latest_week_sel = infer_week_number(str(selected_sheet)) if selected_sheet else -1
+     latest_week_book = max_week_number(list(getattr(workbook, "sheetnames", []) or [])) if workbook is not None else -1
+-
+     latest_week = latest_week_sel if latest_week_sel >= 0 else (latest_week_cfg if latest_week_cfg > 0 else latest_week_book)
+ 
+     debug["latest_week_cfg"] = latest_week_cfg if latest_week_cfg else None
+@@ -322,6 +332,32 @@     debug["latest_week_book"] = latest_week_book if latest_week_book >= 0 else None
+     debug["latest_week_used"] = latest_week if latest_week and latest_week > 0 else None
+ 
++    # Scope normalization (closed-trade window for gates 2–4)
++    scope_norm = str(scope or "LATEST_WEEK").strip().upper()
++    if scope_norm in {"ALL", "ALL_TIME", "HISTORY"}:
++        scope_norm = "ALL"
++    else:
++        scope_norm = "LATEST_WEEK"
++    debug["scope"] = scope_norm
++
++    closed = closed_all
++    if scope_norm == "LATEST_WEEK" and (latest_week and latest_week > 0) and ("WeekClosed" in closed_all.columns):
++        try:
++            wk = pd.to_numeric(closed_all["WeekClosed"], errors="coerce")
++            closed = closed_all[wk == float(latest_week)].copy()
++        except Exception:
++            closed = closed_all
++
++    debug["closed_ct"] = int(len(closed))
++    debug["closed_ct_all"] = int(len(closed_all))
++    debug["open_ct"] = int(len(open_))
++
++    def _num(s: pd.Series) -> pd.Series:
++        return pd.to_numeric(s, errors="coerce")
++
++    realized = _num(closed.get("RealizedPnl", pd.Series(dtype=float))).dropna()
++
++    # Gate 1 — Orphans
+     orphans = None
+     try:
+         if latest_week and (not open_.empty) and ("WeekLastSeen" in open_.columns):
+@@ -330,7 +366,7 @@     except Exception:
+         orphans = None
+ 
+-    # Gate 2 — Tag completeness (requires SetupTag)
++    # Gate 2 — Tag completeness (requires SetupTag; evaluated on scoped closed trades)
+     closed_ct = int(len(closed))
+     tag_completeness: Optional[float] = None
+     missing_tag: Optional[int] = None
+@@ -349,13 +385,75 @@         tag_completeness = None
+         missing_tag = None
+ 
+-    # Gate 3 — Risk shape (requires realized pnl series)
++    # Gate 2 — Open risk-field compliance (Stop + TP1 + TimeStopDays present in latest Week tab)
++    open_compliance: Optional[float] = None
++    open_missing_levels: Optional[int] = None
++    open_total_levels: Optional[int] = None
++    try:
++        wk_sheet = None
++        for sh in list(getattr(workbook, "sheetnames", []) or []):
++            if infer_week_number(str(sh)) == int(latest_week or 0):
++                wk_sheet = str(sh)
++                break
++
++        if wk_sheet:
++            wdf = _load_week_trade_table(workbook, wk_sheet)
++            status_col = _find_col(wdf, ["Status"])
++            stop_col = _find_col(wdf, ["Stop"])
++            tp1_col = _find_col(wdf, ["TP1"])
++            ts_col = _find_col(wdf, ["TimeStopDays", "Time Stop Days", "TimeStop"])
++            if status_col:
++                st_norm = wdf[status_col].astype(str).str.strip().str.lower()
++                open_rows = wdf[st_norm == "open"].copy()
++                open_total_levels = int(len(open_rows))
++
++                def _blank(x: object) -> bool:
++                    if x is None:
++                        return True
++                    try:
++                        if isinstance(x, float) and pd.isna(x):
++                            return True
++                    except Exception:
++                        pass
++                    s = str(x).strip().lower()
++                    return s in {"", "none", "nan"}
++
++                def _ts_ok(x: object) -> bool:
++                    if _blank(x):
++                        return False
++                    try:
++                        float(x)
++                        return True
++                    except Exception:
++                        return False
++
++                if open_total_levels > 0 and stop_col and tp1_col and ts_col:
++                    miss = (
++                        open_rows[stop_col].apply(_blank)
++                        | open_rows[tp1_col].apply(_blank)
++                        | (~open_rows[ts_col].apply(_ts_ok))
++                    )
++                    open_missing_levels = int(miss.sum())
++                    open_compliance = (open_total_levels - open_missing_levels) / open_total_levels
++                elif open_total_levels == 0:
++                    open_compliance = None
++                else:
++                    # Required columns not found; keep N/A to avoid invented values.
++                    open_compliance = None
++    except Exception:
++        open_compliance = None
++        open_missing_levels = None
++        open_total_levels = None
++
++    # Gate 3/4 — Stats on realized pnl series (scoped)
+     payoff: Optional[float] = None
+     max_loss: Optional[float] = None
+     total_pnl: Optional[float] = None
+     best_contrib: Optional[float] = None
+     top3_contrib: Optional[float] = None
+     win_rate: Optional[float] = None
++    avg_win_val: Optional[float] = None
++    avg_loss_val: Optional[float] = None
+ 
+     if closed_ct > 0 and (not realized.empty):
+         try:
+@@ -368,6 +466,10 @@         try:
+             avg_win = realized[realized > 0].mean()
+             avg_loss = realized[realized < 0].mean()
++            if pd.notna(avg_win):
++                avg_win_val = float(avg_win)
++            if pd.notna(avg_loss):
++                avg_loss_val = float(avg_loss)
+             if pd.notna(avg_win) and pd.notna(avg_loss) and avg_loss != 0:
+                 payoff = float(avg_win / abs(avg_loss))
+         except Exception:
+@@ -388,13 +490,15 @@         except Exception:
+             win_rate = None
+ 
+-        try:
+-            if total_pnl is not None and total_pnl != 0:
++        # Gate 4 contribution metrics are only meaningful when total pnl is positive.
++        try:
++            if total_pnl is not None and total_pnl > 0:
+                 best = realized.max()
+-                if pd.notna(best):
++                if pd.notna(best) and float(best) > 0:
+                     best_contrib = float(best / total_pnl)
++
+                 top3 = realized[realized > 0].nlargest(3).sum()
+-                if pd.notna(top3):
++                if pd.notna(top3) and float(top3) > 0:
+                     top3_contrib = float(top3 / total_pnl)
+         except Exception:
+             best_contrib = None
+@@ -403,6 +507,7 @@     # Thresholds
+     th_orphans = cfg.get("Gate1_Orphans_Max", None)
+     th_tag = cfg.get("Gate2_TagCompleteness_Min", None)
++    th_comp = cfg.get("Gate2_Compliance_Min", None)
+     th_payoff = cfg.get("Gate3_Payoff_Min", None)
+     th_maxloss = cfg.get("Gate3_MaxLoss_Min", None)
+     th_best = cfg.get("Gate4_BestTradeContrib_Max", None)
+@@ -424,12 +529,16 @@     gates_view = pd.DataFrame(
+         [
+             ["Gate 1 — Data Integrity", "Orphan open trades", orphans, th_orphans, _pass(orphans, th_orphans, "<=")],
+-            ["Gate 2 — Process Stability", "SetupTag completeness", tag_completeness, th_tag, _pass(tag_completeness, th_tag, ">=")],
++            ["Gate 1 — Data Integrity", "Closed trades missing SetupTag (count)", missing_tag, None, None],
++            ["Gate 2 — Process Stability", "SetupTag completeness (closed trades %)", tag_completeness, th_tag, _pass(tag_completeness, th_tag, ">=")],
++            ["Gate 2 — Process Stability", "Open risk fields filled (Stop+TP1+TimeStopDays %)", open_compliance, th_comp, _pass(open_compliance, th_comp, ">=")],
+             ["Gate 3 — Risk Shape", "Payoff ratio (AvgWin/abs(AvgLoss))", payoff, th_payoff, _pass(payoff, th_payoff, ">=")],
+             ["Gate 3 — Risk Shape", "Max single-trade loss ($)", max_loss, th_maxloss, _pass(max_loss, th_maxloss, ">=")],
+             ["Gate 4 — Repeatability", "Best trade contribution (Best/Total)", best_contrib, th_best, _pass(best_contrib, th_best, "<=")],
+             ["Gate 4 — Repeatability", "Top3 winners contribution (Top3/Total)", top3_contrib, th_top3, _pass(top3_contrib, th_top3, "<=")],
+             ["Info", "Win rate (closed trades)", win_rate, None, None],
++            ["Info", "Avg win ($)", avg_win_val, None, None],
++            ["Info", "Avg loss ($)", avg_loss_val, None, None],
+             ["Info", "Total realized P&L ($)", total_pnl, None, None],
+         ],
+         columns=["Gate", "Metric", "Value", "Threshold", "Pass?"],
+@@ -440,11 +549,16 @@             "orphans": orphans,
+             "tag_completeness": tag_completeness,
+             "missing_tag": missing_tag,
++            "open_compliance": open_compliance,
++            "open_missing_levels": open_missing_levels,
++            "open_total_levels": open_total_levels,
+             "payoff": payoff,
+             "max_loss": max_loss,
+             "best_contrib": best_contrib,
+             "top3_contrib": top3_contrib,
+             "win_rate": win_rate,
++            "avg_win": avg_win_val,
++            "avg_loss": avg_loss_val,
+             "total_pnl": total_pnl,
+         }
+     )
+
+========================================================================================
+# stockos_cockpit/execution_vibe.py
+--- a/stockos_cockpit/execution_vibe.py+++ b/stockos_cockpit/execution_vibe.py@@ -1,6 +1,6 @@ """Execution Vibe Check (serious + fun micro-visual).
+ 
+-Release: v9.0.2 (2026-02-02)
++Release: v9.1.0 (2026-02-02)
+ This is intentionally *not* a trading signal. It's a process-quality mirror:
+ - Uses deterministic Gate metrics computed from the workbook.
+ - Produces a lightweight "vibe score" and a tiny trend chart.
+@@ -20,6 +20,7 @@ 
+ import json
+ import os
++import re
+ import pandas as pd
+ import streamlit as st
+ 
+@@ -38,46 +39,94 @@ def compute_vibe_score(gates_df: pd.DataFrame, debug: Dict[str, Any]) -> Tuple[int, str, List[str]]:
+     """Return (score_0_100, label, reasons).
+ 
+-    V5.1 tweak:
+-    - More personality in the label mapping (operator comfort).
+-    - Slightly richer scoring using *existing* deterministic gate + rollup stats.
+-    - No authority/state changes (workbook remains the state machine).
++    Notes
++    -----
++    - Advisory-only: does not change workbook/plan.
++    - Uses Gate Dashboard metrics (deterministic) + a few light rollup-derived nudges.
++    - Scored on the gate-engine scope (default: LATEST_WEEK) to avoid stale-history dominance.
+     """
+     reasons: List[str] = []
+ 
+     if gates_df is None or gates_df.empty:
+-        return 0, "No closed trades yet", ["No closed-trade history available for gate scoring yet."]
++        return 0, "No gate data yet", ["No gate metrics available yet (Trade_Rollup empty and no Week-tab fallback)."]
+ 
+     # --- Gate-weighted penalties (deterministic) ---
+     score = 100
+-    na_ct = 0
+ 
+     # Gate severity weights: bookkeeping > positioning hygiene > exits > misc.
+     gate_weight = {"G1": 30, "G2": 18, "G3": 22, "G4": 10}
+ 
++    def _gate_code(gate_label: object) -> str:
++        s = str(gate_label or "").strip().upper()
++        m = re.search(r"\bGATE\s*(\d)\b", s)
++        if m:
++            return f"G{m.group(1)}"
++        return s
++
++    # Count metrics per gate (for weight-splitting across multiple rows per gate).
++    metrics_per_gate: Dict[str, int] = {}
+     try:
+         for _, row in gates_df.iterrows():
+-            g = str(row.get("Gate") or "").strip().upper()
++            code = _gate_code(row.get("Gate"))
+             p = str(row.get("Pass?") or "").strip().upper()
+-            if p == "FAIL":
+-                score -= int(gate_weight.get(g, 15))
+-            elif p == "N/A":
+-                na_ct += 1
+-    except Exception:
+-        # Fallback: count-only
+-        pass_col = gates_df.get("Pass?")
+-        fail_ct = int((pass_col == "FAIL").sum()) if pass_col is not None else 0
+-        na_ct = int((pass_col == "N/A").sum()) if pass_col is not None else 0
+-        score -= fail_ct * 20
++            if code in gate_weight and p in {"PASS", "FAIL", "N/A"}:
++                metrics_per_gate[code] = int(metrics_per_gate.get(code, 0)) + 1
++    except Exception:
++        metrics_per_gate = {}
++
++    # Fail + N/A counts (used for penalties + reasons)
++    fail_ct = 0
++    na_all_ct = 0
++    na_key_ct = 0
++
++    closed_ct = 0
++    try:
++        closed_ct = int(debug.get("closed_ct") or 0)
++    except Exception:
++        closed_ct = 0
++
++    key_na_metrics = {
++        "Orphan open trades",
++        "Open risk fields filled (Stop+TP1+TimeStopDays %)",
++    }
++
++    try:
++        for _, row in gates_df.iterrows():
++            code = _gate_code(row.get("Gate"))
++            metric = str(row.get("Metric") or "").strip()
++            p = str(row.get("Pass?") or "").strip().upper()
++
++            if p == "FAIL" and code in gate_weight:
++                w = int(gate_weight.get(code, 15))
++                denom = max(1, int(metrics_per_gate.get(code, 1)))
++                per_metric = max(5, int(round(w / denom)))
++                score -= per_metric
++                fail_ct += 1
++
++            if p == "N/A":
++                na_all_ct += 1
++                if metric in key_na_metrics:
++                    na_key_ct += 1
++    except Exception:
++        pass
+ 
+     # Mild penalty: missing thresholds/inputs reduce confidence.
+-    score -= int(na_ct) * 4
+-
+-    # --- Rollup-derived spice (still deterministic) ---
++    # If no closed trades yet, don't punish N/A on closed-trade-dependent stats (avoid noisy early-week scores).
++    na_penalty_ct = na_all_ct if closed_ct > 0 else na_key_ct
++    score -= int(na_penalty_ct) * 4
++
++    scope = str(debug.get("scope") or "").strip().upper()
++    if closed_ct <= 0:
++        if scope:
++            reasons.append(f"No closed trades yet in {scope} scope — score emphasizes hygiene + open-risk completeness.")
++        else:
++            reasons.append("No closed trades yet — score emphasizes hygiene + open-risk completeness.")
++
++    # --- Rollup-derived nudges (still deterministic) ---
+     total_pnl = debug.get("total_pnl")
+     if isinstance(total_pnl, (int, float)) and total_pnl < 0:
+         score -= 10
+-        reasons.append("Week is red (realized P&L < 0).")
++        reasons.append("Realized P&L < 0 (scope).")
+ 
+     payoff = debug.get("payoff")
+     if isinstance(payoff, (int, float)):
+@@ -101,7 +150,7 @@             best_trade_contrib = float(bc) * 100.0
+     if isinstance(best_trade_contrib, (int, float)) and best_trade_contrib >= 80:
+         score -= 5
+-        reasons.append("One-trade carry: best trade is doing most of the work (watch for give-back).")
++        reasons.append("One-trade carry risk (best trade dominates profits).")
+ 
+     orphans = debug.get("orphans_count")
+     if orphans is None:
+@@ -109,6 +158,22 @@     if isinstance(orphans, (int, float)) and orphans > 0:
+         reasons.append("Orphan open trades detected (bookkeeping drift risk).")
+ 
++    open_comp = debug.get("open_compliance")
++    th_open = None
++    try:
++        th_open = gates_df.loc[gates_df["Metric"] == "Open risk fields filled (Stop+TP1+TimeStopDays %)", "Threshold"].iloc[0]
++    except Exception:
++        th_open = None
++    try:
++        th_open_f = float(th_open) if th_open is not None and th_open != "" else None
++    except Exception:
++        th_open_f = None
++
++    if isinstance(open_comp, (int, float)) and th_open_f is not None and float(open_comp) < float(th_open_f):
++        reasons.append("Open trades missing required risk fields (Stop/TP1/TimeStopDays).")
++    elif isinstance(open_comp, (int, float)) and th_open_f is None and float(open_comp) < 0.85:
++        reasons.append("Open trades missing required risk fields (Stop/TP1/TimeStopDays).")
++
+     trades_closed = debug.get("trades_closed")
+     if trades_closed is None:
+         trades_closed = debug.get("closed_ct")
+@@ -118,46 +183,54 @@     # Clamp
+     score = max(0, min(100, int(round(score))))
+ 
+-    # Outlandish / personality mapping (operator comfort)
++    # Personality mapping (keep it light)
+     if score >= 92:
+-        label = "Gigabrain mode 🧠⚡"
++        label = "Smooth execution 🧠"
+     elif score >= 85:
+         label = "Locked in 🔒"
+     elif score >= 75:
+-        label = "Clean-ish. Don't get cute 😤"
++        label = "Clean-ish 😤"
+     elif score >= 65:
+-        label = "Vibes are mid. Tighten screws 🪛"
++        label = "Mid — tighten screws 🪛"
+     elif score >= 55:
+-        label = "Slippery. You're leaking edge 🫠"
++        label = "Leaking edge 🫠"
+     elif score >= 45:
+-        label = "Chaos creeping in 🧨"
++        label = "Messy 🧨"
+     else:
+-        label = "I'm cooked. Step away 🔥"
++        label = "Step back, reset 🔥"
+ 
+     # If nothing notable was detected, add a steady-state reason.
+     if not reasons:
+         reasons.append("No major leaks detected in gates + rollup. Keep doing the boring things.")
+ 
+     # Always mention failing gates count (when available) to keep it actionable.
+-    try:
+-        pass_col = gates_df.get("Pass?")
+-        fail_ct2 = int((pass_col == "FAIL").sum()) if pass_col is not None else 0
+-        if fail_ct2:
+-            reasons.append(f"{fail_ct2} gate(s) failing → fix the biggest leak first.")
+-    except Exception:
+-        pass
++    if fail_ct:
++        reasons.append(f"{fail_ct} gate metric(s) failing → fix the biggest leak first.")
+ 
+     return score, label, reasons
+-
+-
+ def _fingerprint(debug: Dict[str, Any]) -> str:
+     """Stable-ish fingerprint to avoid appending vibe history on every rerun."""
++    def _f(x: object, nd: int = 4) -> str:
++        try:
++            if x is None:
++                return ""
++            return str(round(float(x), nd))
++        except Exception:
++            return str(x or "")
++
+     parts = [
++        str(debug.get("scope") or ""),
++        str(debug.get("latest_week_used") or ""),
+         str(debug.get("closed_ct") or 0),
+         str(debug.get("open_ct") or 0),
+-        str(round(float(debug.get("total_pnl") or 0.0), 2)),
+-        str(round(float(debug.get("payoff") or 0.0), 4)),
++        _f(debug.get("total_pnl"), 2),
++        _f(debug.get("payoff"), 4),
++        _f(debug.get("max_loss"), 2),
++        _f(debug.get("best_contrib"), 4),
++        _f(debug.get("top3_contrib"), 4),
+         str(debug.get("orphans") or 0),
++        str(debug.get("missing_tag") or 0),
++        _f(debug.get("open_compliance"), 4),
+     ]
+     return "|".join(parts)
+ 
+@@ -272,7 +345,7 @@         pass
+ 
+     with st.expander("Why this score?", expanded=False):
+-        st.caption("Computed deterministically from the workbook (Trade_Rollup + Config thresholds, with Week-table fallback). Advisory-only.")
++        st.caption("Computed deterministically from the workbook (Trade_Rollup + Config thresholds, with Week-table fallback). Scope: latest week for closed-trade stats. Advisory-only.")
+         try:
+             st.dataframe(gates_df, hide_index=True, use_container_width=True)
+         except Exception:
+
+========================================================================================
+# stockos_cockpit/advanced_tab.py
+--- a/stockos_cockpit/advanced_tab.py+++ b/stockos_cockpit/advanced_tab.py@@ -2,7 +2,7 @@ 
+ Advanced tab renderer (moved out of account_cockpit.py (formerly legacy_single_app.py)).
+ 
+-Release: v9.0.2 (2026-02-02)
++Release: v9.1.0 (2026-02-02)
+ """
+ 
+ from __future__ import annotations
+@@ -11,6 +11,8 @@ 
+ import pandas as pd
+ import streamlit as st
++
++from .constants import PROTOCOL_VERSION
+ 
+ from .gate_engine import compute_gate_dashboard, load_trade_rollup
+ from .schema_map import validate_plan_packet
+@@ -99,7 +101,37 @@     st.markdown("### Position view (normalized)")
+     if pos_view is not None and not getattr(pos_view, "empty", True):
+         with st.expander("Show position table", expanded=False):
+-            _df_show(pos_view, hide_index=True)
++            # Show a compact "key columns" slice first (avoids horizontal-scroll misses).
++            key_cols = [
++                "Attention",
++                "Ticker",
++                "Status",
++                "Sleeve",
++                "Tier",
++                "Entry",
++                "Entry Date",
++                "Shares",
++                "Price",
++                "P/L %",
++                "Stop",
++                "Free Roll",
++                "Stop Buffer %",
++                "TP1",
++                "TP1 Gap %",
++                "TP2",
++                "TP2 Gap %",
++                "Days In Trade",
++                "Time Stop (days)",
++                "Top Alert",
++                "Notes",
++            ]
++            try:
++                key_view = pos_view[[c for c in key_cols if c in pos_view.columns]].copy()
++            except Exception:
++                key_view = pos_view
++            _df_show(key_view, hide_index=True)
++            with st.expander("All columns", expanded=False):
++                _df_show(pos_view, hide_index=True)
+     else:
+         st.caption("No open positions view.")
+ 
+@@ -118,7 +150,7 @@                 pass
+ 
+ 
+-            st.caption("Computed from Trade_Rollup + Config when available; falls back to Week-tab trade tables when Trade_Rollup is empty. Independent of Excel formula caches.")
++            st.caption("Computed from Trade_Rollup + Config when available; falls back to Week-tab trade tables when Trade_Rollup is empty. Scope: latest week for closed-trade gates. Independent of Excel formula caches.")
+ 
+             if gates_df is not None and not getattr(gates_df, "empty", True):
+                 _df_show(gates_df, hide_index=True)
+@@ -137,12 +169,12 @@ 
+     
+ 
+-    st.markdown("### Convexity Advisory Pack (v7)")
++    st.markdown(f"### Convexity Advisory Pack ({PROTOCOL_VERSION})")
+     st.caption("Advisory-only. Runs on already-loaded returns + workbook/plan levels. No workbook writes.")
+ 
+     convexity_pack_on = bool(ctx.get("convexity_pack_on", False))
+     if not convexity_pack_on:
+-        bubble("Convexity Pack", "Toggle 'Convexity Advisory Pack (v7)' in the sidebar to render this block.", tone="info")
++        bubble("Convexity Pack", "Toggle 'Convexity Advisory Pack' in the sidebar to render this block.", tone="info")
+     else:
+         try:
+             from stockos_cockpit.convexity_pack import build_convexity_pack
+@@ -190,7 +222,7 @@             except Exception:
+                 expand = False
+ 
+-            with st.expander("Convexity Advisory Pack (v7)", expanded=expand):
++            with st.expander(f"Convexity Advisory Pack ({PROTOCOL_VERSION})", expanded=expand):
+                 st.caption("Scenario-based + deterministic. Alerts and pings are still driven by plan/workbook levels + prices.")
+ 
+                 c1, c2, c3, c4 = st.columns(4)
+
+========================================================================================
+# stockos_cockpit/execution_tab.py
+--- a/stockos_cockpit/execution_tab.py+++ b/stockos_cockpit/execution_tab.py@@ -1,6 +1,6 @@ """Execution tab renderer (Single Account Cockpit).
+ 
+-Release: v9.0.2 (2026-02-02)
++Release: v9.1.0 (2026-02-02)
+ Scope
+ -----
+ - UI rendering only (no trading logic, no workbook mutation).
+@@ -680,6 +680,7 @@                         "Price",
+                         "P/L %",
+                         "Stop",
++                        "Free Roll",
+                         "Stop Buffer %",
+                         "TP1",
+                         "TP1 Gap %",
+@@ -885,4 +886,4 @@                         render_table_fn(wl_disp, kind="watchlist", key=f"{ns}__watchlist_all")
+ 
+         with st.expander("Operator loop (workflow reminder)", expanded=False):
+-            st.caption("Operator loop: alerts → ping → execute → update workbook → delta ping → new plan/packet → refresh cockpit.")+            st.caption("Operator loop: alerts → ping → execute → update workbook → delta ping → new plan/packet → refresh cockpit.")
+
+========================================================================================
+# stockos_cockpit/account_cockpit.py
+--- a/stockos_cockpit/account_cockpit.py+++ b/stockos_cockpit/account_cockpit.py@@ -1,6 +1,6 @@ """Account cockpit UI.
+ 
+-Release: v9.0.2 (2026-02-02)
++Release: v9.1.0 (2026-02-02)
+ Why this exists
+ --------------
+ - One cockpit surface that can load either Sandbox or Production workbook clones.
+@@ -2889,7 +2889,7 @@             )
+             
+             convexity_pack_on = st.toggle(
+-                "Convexity Advisory Pack (v7)",
++                f"Convexity Advisory Pack ({PROTOCOL_VERSION})",
+                 value=bool(saved_settings.get("convexity_pack_on", False)),
+                 disabled=not bool(advanced_layer),
+                 help="Advisory-only convexity proxy metrics (uses already-fetched returns). Rendered in the Advanced tab to keep Execution focused.",
+@@ -3710,4 +3710,4 @@     return run_account_cockpit()
+ 
+ # Deprecated alias kept for older imports.
+-run_single_account_legacy = run_single_account+run_single_account_legacy = run_single_account
+
+========================================================================================
+# stockos_cockpit/glossary.py
+--- a/stockos_cockpit/glossary.py+++ b/stockos_cockpit/glossary.py@@ -1,6 +1,6 @@ """Glossary (operator-facing).
+ 
+-Release: v9.0.2 (2026-02-02)
++Release: v9.1.0 (2026-02-02)
+ Goal
+ ----
+ Provide *layman's* definitions for cockpit terms without cluttering the main UI.
+@@ -63,6 +63,20 @@         tags=("risk", "monitoring"),
+     ),
+     GlossaryItem(
++        term="Free Roll",
++        meaning="A position state where Stop is at/above Entry and price is above Entry (downside largely removed).",
++        helpful="Signals you can prioritize targets/time stop over stop-risk (still watch for give-back).",
++        aliases=("Free roll", "FR", "Break-even+"),
++        tags=("risk", "monitoring"),
++    ),
++    GlossaryItem(
++        term="Days In Trade",
++        meaning="Trading-day (weekdays) count since the earliest entry date for the position.",
++        helpful="Used for time-stop rotation logic and DAYS_IN_TRADE advisories without counting weekends.",
++        aliases=("DIT", "DaysInTrade"),
++        tags=("process", "monitoring"),
++    ),
++    GlossaryItem(
+         term="TP1 / TP2",
+         meaning="Profit targets. TP1 is where you de-risk (partial). TP2 is where you usually finish the trade.",
+         helpful="Turns 'winning' into realized gains and reduces the chance of giving winners back.",
+@@ -78,8 +92,8 @@     ),
+     GlossaryItem(
+         term="Time Stop",
+-        meaning="A rotation rule: if the trade doesn't work within the expected time window, rotate to better setups.",
+-        helpful="Avoids dead-money holds and opportunity cost.",
++        meaning="A rotation rule: if the trade doesn't work within the expected trading-day window, rotate to better setups.",
++        helpful="Avoids dead-money holds and opportunity cost; keeps the 1–10 trading-day intent honest.",
+         aliases=("Rotation stop",),
+         tags=("process", "execution"),
+     ),
+@@ -99,8 +113,8 @@     ),
+     GlossaryItem(
+         term="Chop",
+-        meaning="Choppy price action: lots of reversals, low follow-through, false breakouts.",
+-        helpful="Warns you to tighten expectations, size down, and avoid forcing trades.",
++        meaning="Broad market behavior (often SPY/QQQ). 'Tape up' = tailwind, 'tape down' = headwind.",
++        helpful="Explains why multiple names move together; helps you avoid fighting market direction.",
+         aliases=("Choppy", "Chop zone"),
+         tags=("market",),
+     ),
+
+========================================================================================
+# St0ckOS_PatchNotes_2026-02-02.md
+--- a/St0ckOS_PatchNotes_2026-02-02.md+++ b/St0ckOS_PatchNotes_2026-02-02.md@@ -1,8 +1,25 @@ # St0ckOS Patch Notes — 2026-02-02
+ 
+-## v9.0.2 (build 2026-02-02.12) — "V Cephei"
+-
+-**St0ckOS:** v9.0.2  
++
++## v9.1.0 (build 2026-02-02.13) — "V Cephei (minor)"
++
++**St0ckOS:** v9.1.0  
++**DevRoom:** v3.2.1  
++
++**Scope:** minor UX + deterministic-metrics alignment — execution vibe + gates + trading-day time stops.  
++**Guarantee:** workbook remains authoritative. Ping template schema/ordering unchanged.
++
++### Changes
++- **Execution Vibe Check:** fixed gate-weight mapping + expanded material-change fingerprint (trend/deltas no longer look stale).
++- **Gate engine:** completed **Gate2_Compliance_Min** (open trades must have Stop/TP1/TimeStopDays filled) + added Avg Win/Avg Loss info rows.
++- **Gate 4 repeatability:** contribution metrics are now **N/A** when total realized P&L ≤ 0 (prevents misleading passes/fails on red weeks).
++- **Time stops:** `Days In Trade` is now computed in **trading days (weekdays)** (aligns time-stop + `DAYS_IN_TRADE` advisories; weekends excluded).
++- **Positions view:** `Free Roll` surfaced in compact holdings view + key-columns slice; glossary expanded (Free Roll + Days In Trade).
++- **Convexity/Advanced UI:** labels now pin to protocol version (removes "v7" drift).
++
++## v9.1.0 (build 2026-02-02.13) — "V Cephei"
++
++**St0ckOS:** v9.1.0  
+ **DevRoom:** v3.2.1  
+ 
+ **Scope:** bugfix release — **STATE COMMIT** reliability + cockpit UX; protocol refinement for quick fills (same‑ping new buys).  
+@@ -19,9 +36,9 @@ 
+ ---
+ 
+-## v9.0.1 (build 2026-02-02.11) — "Audit Embedded" (Major)
+-
+-**St0ckOS:** v9.0.1  
++## v9.1.0 (build 2026-02-02.13) — "Audit Embedded" (Major)
++
++**St0ckOS:** v9.1.0  
+ **DevRoom:** v3.2.1  
+ 
+ **Scope:** audit remediation — operational excellence + data integrity (cockpit-only; advisory-only).  
+@@ -35,9 +52,9 @@ 
+ ---
+ 
+-## v9.0.1 (build 2026-02-02.11) — "V Cephei" (Minor)
+-
+-**St0ckOS:** v9.0.1  
++## v9.1.0 (build 2026-02-02.13) — "V Cephei" (Minor)
++
++**St0ckOS:** v9.1.0  
+ **DevRoom:** v3.2.1  
+ 
+ **Scope:** minor hardening — plan packet validity + operator clarity (advisory-only).  
+@@ -53,13 +70,13 @@ - **QA guardrail:** added a deterministic `qa_consistency` check to ensure `trigger_px` backfill occurs when entry levels exist and is never invented when absent.
+ - **Packaging hygiene:** Manifest diff filename refs corrected; Patch Notes build IDs aligned (anti-drift).
+ 
+-- **Version sync:** protocol + templates + workbooks bumped to `v8.2.0` / build `2026-02-02.11` (anti‑drift; filenames + headers aligned).
+-
+----
+-
+-## v9.0.1 (build 2026-02-02.11) — "V Cephei" (Minor)
+-
+-**St0ckOS:** v9.0.1  
++- **Version sync:** protocol + templates + workbooks bumped to `v8.2.0` / build `2026-02-02.13` (anti‑drift; filenames + headers aligned).
++
++---
++
++## v9.1.0 (build 2026-02-02.13) — "V Cephei" (Minor)
++
++**St0ckOS:** v9.1.0  
+ **DevRoom:** v3.2.1  
+ 
+ **Scope:** minor hardening — beta math consistency + QA gate expansions (advisory-only).  
+@@ -78,12 +95,12 @@     Adds deterministic QA checks for both scenarios to prevent regression.
+   - `release_smoke` synthetic plan now injects one minimal watchlist item (exercises watchlist validation even when no plan.json is provided).
+ - **CI-ready gate:** added `python -m stockos_cockpit.ci_gate` (wraps `qa_consistency` and prints a one-line PASS/FAIL summary).
+-- **Version sync:** protocol + templates + workbooks bumped to `v8.1.0` / build `2026-02-02.11` (anti‑drift; filenames + headers aligned).
+-
+----
+-## v9.0.1 (build 2026-02-02.11) — "V Cephei" (Hotfix)
+-
+-**St0ckOS:** v9.0.1  
++- **Version sync:** protocol + templates + workbooks bumped to `v8.1.0` / build `2026-02-02.13` (anti‑drift; filenames + headers aligned).
++
++---
++## v9.1.0 (build 2026-02-02.13) — "V Cephei" (Hotfix)
++
++**St0ckOS:** v9.1.0  
+ **DevRoom:** v3.2.1  
+ 
+ **Scope:** post‑release P0 hotfix — restore Ping Center rendering (Redeploy/Rotation ping skeleton arg mismatch).  
+@@ -92,13 +109,13 @@ ### Changes
+ - **State machine hardening (Stop/TP/TimeStopDays):** introduced **STATE COMMIT** (cache-safe workbook patch) to write plan.json levels into Week-tab columns, eliminating plan-only risk fields drift.
+ - **Ping Center crash fix (P0):** `make_redeploy_ping_skeleton()` + `make_rotation_ping_skeleton()` now accept the `vol20_map` keyword passed by `render_ping_console()` (prevents `TypeError` when opening Redeploy / Rotation tabs).
+-- **Version sync:** protocol + templates + workbooks bumped to `v8.0.2` / build `2026-02-02.11` (anti‑drift; filenames + headers aligned).
+-
+----
+-
+-## v9.0.1 (build 2026-02-02.11) — "V Cephei" (Hotfix)
+-
+-**St0ckOS:** v9.0.1  
++- **Version sync:** protocol + templates + workbooks bumped to `v8.0.2` / build `2026-02-02.13` (anti‑drift; filenames + headers aligned).
++
++---
++
++## v9.1.0 (build 2026-02-02.13) — "V Cephei" (Hotfix)
++
++**St0ckOS:** v9.1.0  
+ **DevRoom:** v3.2.1  
+ 
+ **Scope:** post‑release P0 hotfix — restore Ping Center rendering (Trigger builder arg mismatch).  
+
+========================================================================================
+# St0ckOS_Schema_Map_v9.0.2.md -> St0ckOS_Schema_Map_v9.1.0.md
+--- a/St0ckOS_Schema_Map_v9.0.2.md+++ b/St0ckOS_Schema_Map_v9.1.0.md@@ -1,7 +1,7 @@-# St0ckOS Schema Map — v9.0.2
++# St0ckOS Schema Map — v9.1.0
+ 
+-**Release:** v9.0.2 (2026-02-02)  
+-**Build:** 2026-02-02.12
++**Release:** v9.1.0 (2026-02-02)  
++**Build:** 2026-02-02.13
+ 
+ ## Purpose
+ This is the single reference for **where cockpit fields come from** and **what is authoritative**.
+@@ -47,7 +47,7 @@ | Ticker | Workbook | — | positions[].ticker | Week # (trade table) → `Ticker` | Identifier |
+ | Status | Workbook | Plan | positions[].status | Week # → `Status` | Workbook wins |
+ | Shares | Workbook | Plan | positions[].qty | Week # → `Shares` | Workbook wins |
+-| Entry Date | Workbook | Plan | positions[].entry_date | Week # → `Entry Date` | Used for time-in-trade / time-stop |
++| Entry Date | Workbook | Plan | positions[].entry_date | Week # → `Entry Date` | Used for time-in-trade / time-stop (trading days; weekends excluded) |
+ | Entry Px | Workbook | Plan | positions[].entry_px | Week # → `Entry Price` | Workbook wins |
+ | Side | Plan Packet | Default LONG | positions[].side | — | Template workbook omits Side (swing-long default) |
+ | Sleeve | Workbook (Ledger_Events) | Plan Packet | positions[].sleeve | Ledger_Events → `Sleeve` | Backfilled into positions view when Week trade table does not carry Sleeve |
+@@ -58,7 +58,8 @@ | TP Stage | Plan Packet | — | positions[].tp_stage | — | (v6.2.0+) Optional. Use to prevent repeated TP1 pings after a TP1 trim. Suggested values: `PRE_TP1`, `POST_TP1`, `POST_TP2` |
+ | TP1 Done | Plan Packet | — | positions[].tp1_done | — | (v6.2.0+) Optional boolean. If true, cockpit suppresses TP1 alerts/pings |
+ | TP2 Done | Plan Packet | — | positions[].tp2_done | — | (v6.2.0+) Optional boolean. If true, cockpit suppresses TP2 alerts/pings |
+-| Time Stop (days) | Workbook | Plan Packet (staging only) | positions[].time_stop_days | Week # → `TimeStopDays` | **Required for `Status=Open` (v9.0.1+).** Default is **10** when unspecified; STATE COMMIT writes the value into workbook to prevent blanks. |
++| Time Stop (days) | Workbook | Plan Packet (staging only) | positions[].time_stop_days | Week # → `TimeStopDays` | **Required for `Status=Open` (v9.0.1+).** Days are **trading days (weekdays)** in cockpit; default is **10** when unspecified. STATE COMMIT writes the value into workbook to prevent blanks. |
++| Days In Trade | Derived (Entry Date) | — | — | — | Trading-day (weekdays) count since earliest Entry Date; drives time-stop + `DAYS_IN_TRADE` advisories. |
+ | Price | LIVE feed | — | — | — | Provider: yfinance (primary); Stooq daily fallback |
+ | Change% | Derived (LIVE) | — | — | — | From LIVE price series |
+ | Stop Buffer % | Derived (LIVE + levels) | — | — | — | (Price−Stop)/Price |
+
+========================================================================================
+# St0ckOS_Command_Templates_v9.0.2.md -> St0ckOS_Command_Templates_v9.1.0.md
+--- a/St0ckOS_Command_Templates_v9.0.2.md+++ b/St0ckOS_Command_Templates_v9.1.0.md@@ -1,18 +1,18 @@ # St0ckOS — Command Templates (Ping / Prompt Blocks)
+ 
+-**Release:** v9.0.2 (2026-02-02)
++**Release:** v9.1.0 (2026-02-02)
+ 
+ These are the **canonical** copy/paste templates used to run St0ckOS under time pressure.
+ 
+ - Do **not** edit these blocks casually.
+ - Any change to field names, ordering, or required lines is **template drift** and must be treated as a **version bump**.
+ - The Streamlit cockpit (`stockos_cockpit/pings.py`) must match these templates exactly.
+-- These templates are mirrored in `St0ckOS_Protocol_v9.0.2.md` (Section 4–5). If they ever diverge, treat it as a defect.
+-
+----
+-
+-
+-## Attachment Contract (v9.0.2)
++- These templates are mirrored in `St0ckOS_Protocol_v9.1.0.md` (Section 4–5). If they ever diverge, treat it as a defect.
++
++---
++
++
++## Attachment Contract (v9.1.0)
+ - **Workbook (.xlsx) is required for every ping.** It is the state machine.
+ - **plan.json is optional** (needed only for watchlist Entry triggers / optional metadata).
+ - **No plan-only risk fields:** for every `Status = Open` position, `Stop` / `TP1` / `TimeStopDays` must live in the workbook Week tab.  
+@@ -62,7 +62,7 @@ > Use this once per session/day to establish state + risk posture + dashboard mode.
+ 
+ ```text
+-[TRADING OS v9.0.2 — START OF DAY]
++[TRADING OS v9.1.0 — START OF DAY]
+ Checksum: Enforce Execution-First schema. No drift.
+ 
+ Timestamp: AUTO (omit/leave AUTO — St0ckOS stamps at execution)
+
+========================================================================================
+# St0ckOS_Protocol_v9.0.2.md -> St0ckOS_Protocol_v9.1.0.md
+--- a/St0ckOS_Protocol_v9.0.2.md+++ b/St0ckOS_Protocol_v9.1.0.md@@ -1,8 +1,8 @@ # St0ckOS Protocol (Knowledge File)
+ 
+-**Release:** v9.0.2 (2026-02-02)  
+-**Build:** 2026-02-02.12
+-Version: v9.0.2 — "V Cephei"
++**Release:** v9.1.0 (2026-02-02)  
++**Build:** 2026-02-02.13
++Version: v9.1.0 — "V Cephei"
+ Owner: Jae  
+ Purpose: Reduce “leakage of intelligence” (context drift + inconsistent execution) by enforcing a stable, execution-first trading workflow that is scalable to automation **and** compatible with a visual cockpit (Streamlit dashboard).
+ 
+@@ -100,7 +100,7 @@ - **Tag_Dictionary**: **operator-owned (optional)**. Edit if you want custom tag taxonomy.
+ - **Legacy / unknown tabs (e.g., `Sheet1`)**: ignored by cockpit; safe to delete.
+ 
+-### 1.1A Deterministic Near-Scoring Spec (advisory-only) [NEAR_SCORING_SPEC v9.0.2]
++### 1.1A Deterministic Near-Scoring Spec (advisory-only) [NEAR_SCORING_SPEC v9.1.0]
+ - Purpose: a consistent 'how close are we?' signal across **Stop**, **TP1/TP2**, and **Watchlist triggers**. (Attention routing only; not a trade decision.)
+ - Distance-to-level (percent): `distance_pct = abs(px / level - 1) * 100`
+ - Actionable proximity: `actionable := distance_pct <= near_threshold_pct`
+@@ -671,7 +671,7 @@ Paste this daily with your workbook attached:
+ 
+ ```text
+-[TRADING OS v9.0.2 — START OF DAY]
++[TRADING OS v9.1.0 — START OF DAY]
+ Checksum: Enforce Execution-First schema. No drift.
+ 
+ Timestamp: AUTO (omit/leave AUTO — St0ckOS stamps at execution)
+
+========================================================================================
+# St0ckOS_Manifest_v9.0.2.md -> St0ckOS_Manifest_v9.1.0.md
+--- a/St0ckOS_Manifest_v9.0.2.md+++ b/St0ckOS_Manifest_v9.1.0.md@@ -1,6 +1,6 @@-# St0ckOS — Artifact Manifest (v9.0.2)
++# St0ckOS — Artifact Manifest (v9.1.0)
+ 
+-**Release:** v9.0.2 (2026-02-02) • build 2026-02-02.12 • "V Cephei"
++**Release:** v9.1.0 (2026-02-02) • build 2026-02-02.13 • "V Cephei"
+ 
+ ## Purpose
+ This manifest defines the authoritative files that must remain consistent for production use of **St0ckOS** (Protocol + Workbook + Cockpit).
+@@ -19,18 +19,18 @@ 
+ ## Authoritative artifacts (source of truth order)
+ 1) **Protocol (definitions + templates + guardrails)**  
+-   - `St0ckOS_Protocol_v9.0.2.md`
++   - `St0ckOS_Protocol_v9.1.0.md`
+ 
+ 2) **Command Templates (canonical ping/prompt blocks; no drift)**
+-   - `St0ckOS_Command_Templates_v9.0.2.md`
++   - `St0ckOS_Command_Templates_v9.1.0.md`
+ 
+ 3) **CustomGPT / Operator Instructions (schema + anti-drift rules)**  
+-   - `St0ckOS_CustomGPT_Instructions_v9.0.2_St0ckOS.md`  
++   - `St0ckOS_CustomGPT_Instructions_v9.1.0_St0ckOS.md`  
+    - DevRoom (engineering only): `St0ckOS_CustomGPT_Instructions_v3.2.1_DevRoom.md`
+ 
+ 4) **Workbook (.xlsx) — single source of truth for live state**  
+-   - `T1-Workbook-Sandbox-v9.0.2.xlsx`  
+-   - `T1-Workbook-Production-v9.0.2.xlsx`
++   - `T1-Workbook-Sandbox-v9.1.0.xlsx`  
++   - `T1-Workbook-Production-v9.1.0.xlsx`
+ 
+ 5) **Cockpit (Streamlit app) — read-only visualization + alerts + ping generator**  
+    - **Primary:** Account Cockpit (single panel; load either Sandbox or Production workbook)  
+@@ -45,20 +45,20 @@      - Supporting modules: `constants.py`, `workbook_io.py`, `plan_io.py`, `prices.py`, `analytics.py`, `views.py`, `data_health.py`, etc.
+ 
+ 6) **Operator Workflow Overview (intro + hierarchy + prompt scratchpad)**  
+-   - `St0ckOS_Workflow_Overview_v9.0.2.md`
++   - `St0ckOS_Workflow_Overview_v9.1.0.md`
+ 
+ 7) **Architecture Map (where to find xyz; parsing map; file/module index)**  
+-   - `St0ckOS_Architecture_Map_v9.0.2.md`
++   - `St0ckOS_Architecture_Map_v9.1.0.md`
+ 
+ 8) **Schema Map (field provenance: Workbook vs Plan vs LIVE)**
+-   - `St0ckOS_Schema_Map_v9.0.2.md`
++   - `St0ckOS_Schema_Map_v9.1.0.md`
+ 
+ 9) **Decision Log (critical decisions + methodology to prevent drift)**  
+-   - `St0ckOS_Decision_Log_v9.0.2.md`
++   - `St0ckOS_Decision_Log_v9.1.0.md`
+ 
+ 10) **Engineering Next Steps (drift prevention runbooks)**
+-- `QA_Engineering_NextSteps_v9.0.2.md`
+-- `Innovation_Engineering_NextSteps_v9.0.2.md`
++- `QA_Engineering_NextSteps_v9.1.0.md`
++- `Innovation_Engineering_NextSteps_v9.1.0.md`
+ 
+ **Release notes (date-versioned):**
+ - `St0ckOS_PatchNotes_2026-02-02.md`
+@@ -68,16 +68,16 @@ - Also available in-cockpit: **Ping Center → QA & Runbook**
+ 
+ 12) **Weekend Review Prompt (built-in; no standalone artifact)**
+-- Included in: `St0ckOS_Command_Templates_v9.0.2.md`
++- Included in: `St0ckOS_Command_Templates_v9.1.0.md`
+ - Cockpit: Ping Center → Weekend Review (template generator)
+ - Rationale: reduce markdown artifact sprawl + prevent drift.
+ 
+ 13) **Handbook (compiled all-in-one; convenience distribution)**
+-- `St0ckOS_Handbook_v9.0.2.md`
++- `St0ckOS_Handbook_v9.1.0.md`
+ 
+ 14) **Emergency Handbook (break-fix runbook; single page)**
+-- `St0ckOS_Emergency_Handbook_v9.0.2.md`
+-- `St0ckOS_Emergency_Handbook_v9.0.2.pdf`
++- `St0ckOS_Emergency_Handbook_v9.1.0.md`
++- `St0ckOS_Emergency_Handbook_v9.1.0.pdf`
+ 
+ ## Compatibility notes
+ - v5.4.1 is a **patch bump** on the v5.4.x line (no breaking schema changes).
+@@ -89,13 +89,13 @@ - Plan Packet file: `plan.json` (a.k.a. `PLAN_PACKET_JSON`)
+ 
+ ## Auditable diffs
+-- `St0ckOS_v9.0.2_BUILD_2026-02-02.7_to_2026-02-02.8_PATCH.diff` (prior hotfix diff; retained for audit)
+-- `St0ckOS_v9.0.2_BUILD_2026-02-02.8_to_v9.0.2_BUILD_2026-02-02.9_PATCH.diff` (human-readable diff for this release)
++- `St0ckOS_v9.1.0_BUILD_2026-02-02.7_to_2026-02-02.8_PATCH.diff` (prior hotfix diff; retained for audit)
++- `St0ckOS_v9.1.0_BUILD_2026-02-02.8_to_v9.1.0_BUILD_2026-02-02.9_PATCH.diff` (human-readable diff for this release)
+ 
+ ## Consistency rules (must hold)
+ - Workbook tab naming & headers must match the Protocol “Performance Mode” layout:
+   - Trade table header at `A5` with `Status`, `Ticker`, …
+   - Restricted Picks header at `R2` (v7.0.0 templates; legacy `N2` supported)
+ - Cockpit constants must match the Protocol release:
+-  - `PROTOCOL_VERSION = "v9.0.2"` (see `stockos_cockpit/constants.py`)
++  - `PROTOCOL_VERSION = "v9.1.0"` (see `stockos_cockpit/constants.py`)
+ - Any new files introduced under v5.4.1 must carry consistent versioning metadata (doc header or release line).
